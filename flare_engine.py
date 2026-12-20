@@ -309,10 +309,12 @@ class FLAREEngine:
         if reasoning_so_far.strip():
             parts.append(f"Reasoning so far:\n{reasoning_so_far.strip()}")
         parts.append(
-            "Give your BEST concrete short answer based on the clues and your knowledge. "
-            "Do NOT say 'Information not provided', 'Not applicable', 'Unknown', or 'No information available'. "
-            "If asking where someone was born or their nationality, output only the concise place or "
-            "nationality (e.g., \"American\", \"Taiyuan\").\n"
+            "Match the question type concisely:\n"
+            "- Yes/No question: output only 'yes' or 'no'.\n"
+            "- Date/year question: output only the date or year.\n"
+            "- Entity/place/person question: output only the concise entity name or place.\n"
+            "Do NOT output 'unknown', 'not applicable', or 'Information not provided'; "
+            "give your best concrete answer based on the question and clues.\n"
             "Output ONLY one line in the exact format:\n"
             "So the answer is: <short answer>"
         )
