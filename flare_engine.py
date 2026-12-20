@@ -1,12 +1,13 @@
-"""FLARE-direct engine using Qwen/Qwen2.5-3B-Instruct with exact token probabilities."""
+"""FLARE-direct engine (v2) with forced finalization and query logging."""
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import time
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -48,6 +49,13 @@ class GenerationResult:
     latency_sec: float
     generated_tokens: int
     num_retrievals: int
+    hit_step_limit: bool = False
+    used_forced_finalize: bool = False
+    queries_log: List[Dict[str, Any]] = field(default_factory=list)
+
+    def queries_log_json(self) -> str:
+        """Serialize queries_log to a compact JSON string for CSV storage."""
+        return json.dumps(self.queries_log, ensure_ascii=False)
 
 
 def _slice_first_sentence(
@@ -55,6 +63,9 @@ def _slice_first_sentence(
     eos_reached: bool,
 ) -> Tuple[str, List[TokenProb], bool]:
     """Slice a token stream to the end of the first complete sentence.
+
+    Safely ignores leading whitespace/newlines so continuation steps do not
+    prematurely terminate with an empty sentence.
 
     Returns:
         (sentence_text, sentence_token_probs, hit_eos_within_sentence)
@@ -64,28 +75,38 @@ def _slice_first_sentence(
 
     acc_text = ""
     sliced: List[TokenProb] = []
+    seen_non_ws = False
 
     for idx, tp in enumerate(token_probs):
         acc_text += tp.text
         sliced.append(tp)
+
+        if not seen_non_ws:
+            if tp.text.strip():
+                seen_non_ws = True
+            else:
+                continue
 
         stripped = acc_text.strip()
         if len(stripped) < 4:
             continue
 
         # Newline after non-empty content terminates the tentative sentence
-        if "\n" in tp.text and stripped:
-            # Trim trailing text after the first newline if the token bundled more text
-            before_nl = acc_text.split("\n", 1)[0]
-            is_last = idx == len(token_probs) - 1
-            return before_nl, sliced, (eos_reached and is_last)
+        if "\n" in tp.text:
+            # Preserve leading whitespace, cut only at the first newline AFTER non-ws text
+            leading_len = len(acc_text) - len(acc_text.lstrip(" \t\r\n"))
+            body = acc_text[leading_len:]
+            nl_pos = body.find("\n")
+            if nl_pos != -1:
+                sentence = acc_text[: leading_len + nl_pos]
+                is_last = idx == len(token_probs) - 1
+                return sentence, sliced, (eos_reached and is_last)
 
         # Check for sentence-ending punctuation
         if stripped[-1] in ".!?":
             # Avoid splitting on abbreviations (e.g., "Dr.", "U.S.") or decimals
             if stripped[-1] == "." and _ABBREV_RE.search(stripped):
                 continue
-            # If the next token starts with a digit, this '.' is likely a decimal point
             if (
                 stripped[-1] == "."
                 and idx + 1 < len(token_probs)
@@ -107,7 +128,7 @@ def _build_masked_query(
 ) -> str:
     """Construct the BM25 query from a tentative sentence, optionally masking low-prob tokens."""
     if not use_masking:
-        query = sentence_text.strip()
+        query = " ".join(sentence_text.split()).strip()
         return query if re.search(r"[a-zA-Z0-9]", query) else fallback_question
 
     kept_parts = [tp.text for tp in sentence_tokens if tp.prob >= beta]
@@ -118,11 +139,11 @@ def _build_masked_query(
 
 
 class FLAREEngine:
-    """Runs no_retrieval, single_rag, flare_direct, and flare_no_mask with Qwen2.5-3B-Instruct."""
+    """Runs no_retrieval, single_rag, flare_direct, and flare_no_mask."""
 
     def __init__(
         self,
-        model_name: str = "Qwen/Qwen2.5-3B-Instruct",
+        model_name: str = "Qwen/Qwen2.5-7B-Instruct",
         dtype: torch.dtype = torch.float16,
         device_map: str = "auto",
     ) -> None:
@@ -173,6 +194,43 @@ class FLAREEngine:
             add_generation_prompt=True,
         )
         return prompt + assistant_prefix
+
+    def _build_finalize_prompt(
+        self,
+        question: str,
+        reasoning_so_far: str,
+        passages: Optional[Sequence[str]] = None,
+    ) -> str:
+        """Build a concise prompt forcing the model to output only the final answer line."""
+        parts: List[str] = []
+        if passages:
+            context_block = "\n".join(
+                f"[{i + 1}] {doc}" for i, doc in enumerate(passages)
+            )
+            parts.append(f"Reference Passages:\n{context_block}")
+        parts.append(f"Question: {question}")
+        if reasoning_so_far.strip():
+            parts.append(f"Reasoning so far:\n{reasoning_so_far.strip()}")
+        parts.append(
+            "Based on the above, output ONLY the final answer in the exact format:\n"
+            "So the answer is: <short answer>"
+        )
+
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Output only one line in the exact format "
+                    "'So the answer is: <short answer>' with no extra explanation."
+                ),
+            },
+            {"role": "user", "content": "\n\n".join(parts)},
+        ]
+        return self.tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
 
     def _generate_with_probs(
         self,
@@ -246,6 +304,9 @@ class FLAREEngine:
             latency_sec=time.perf_counter() - start,
             generated_tokens=gen_tokens,
             num_retrievals=0,
+            hit_step_limit=False,
+            used_forced_finalize=False,
+            queries_log=[],
         )
 
     def single_rag(
@@ -268,6 +329,9 @@ class FLAREEngine:
             latency_sec=time.perf_counter() - start,
             generated_tokens=gen_tokens,
             num_retrievals=1,
+            hit_step_limit=False,
+            used_forced_finalize=False,
+            queries_log=[{"step": 1, "query": question}],
         )
 
     def _run_flare(
@@ -278,23 +342,27 @@ class FLAREEngine:
         theta: float = 0.2,
         beta: float = 0.4,
         top_k: int = 2,
-        max_retrievals: int = 4,
-        max_steps: int = 6,
+        max_retrievals: int = 6,
+        max_steps: int = 12,
         max_sentence_tokens: int = 48,
     ) -> GenerationResult:
-        """Shared FLARE-direct loop supporting both full masking and no-mask ablation."""
+        """Shared FLARE-direct loop supporting masking ablation, query logs, and forced finalize."""
         start = time.perf_counter()
         generated_so_far = ""
         accumulated_passages: List[str] = []
         seen_passages = set()
+        queries_log: List[Dict[str, Any]] = []
         total_gen_tokens = 0
         num_retrievals = 0
+        stopped_naturally = False
 
-        for _ in range(max_steps):
+        for step_idx in range(1, max_steps + 1):
+            active_passages = accumulated_passages[-6:] if accumulated_passages else None
+
             # Step 1: Generate tentative next sentence
             draft_prompt = self._build_prompt(
                 question=question,
-                passages=accumulated_passages if accumulated_passages else None,
+                passages=active_passages,
                 assistant_prefix=generated_so_far,
             )
             _, draft_tokens, n_tok, draft_eos = self._generate_with_probs(
@@ -307,6 +375,7 @@ class FLAREEngine:
                 draft_tokens, draft_eos
             )
             if not tentative_sent.strip():
+                stopped_naturally = True
                 break
 
             min_prob = min((tp.prob for tp in sent_tokens), default=1.0)
@@ -321,6 +390,14 @@ class FLAREEngine:
                     use_masking=use_masking,
                     fallback_question=question,
                 )
+                queries_log.append(
+                    {
+                        "step": step_idx,
+                        "min_prob": round(min_prob, 4),
+                        "draft": " ".join(tentative_sent.split()),
+                        "query": query,
+                    }
+                )
                 new_docs = retriever.retrieve(query, top_k=top_k)
                 num_retrievals += 1
 
@@ -328,7 +405,6 @@ class FLAREEngine:
                     if doc not in seen_passages:
                         seen_passages.add(doc)
                         accumulated_passages.append(doc)
-                # Keep context bounded for T4 15GB VRAM
                 active_passages = accumulated_passages[-6:]
 
                 # Step 3: Regenerate the next sentence conditioned on retrieved passages
@@ -354,24 +430,58 @@ class FLAREEngine:
                 accepted_eos = sent_eos
 
             # Append accepted sentence cleanly to prefix
+            clean_sent = accepted_sent.lstrip("\r\n")
             if (
                 generated_so_far
                 and not generated_so_far[-1].isspace()
-                and not accepted_sent[0].isspace()
+                and clean_sent
+                and not clean_sent[0].isspace()
             ):
-                generated_so_far += " " + accepted_sent
+                generated_so_far += " " + clean_sent
             else:
-                generated_so_far += accepted_sent
+                generated_so_far += clean_sent
 
             # Stop if EOS reached or final answer phrase produced
-            if accepted_eos or _FINAL_ANSWER_RE.search(accepted_sent):
+            if accepted_eos or _FINAL_ANSWER_RE.search(clean_sent):
+                stopped_naturally = True
                 break
+
+        has_final_answer = bool(_FINAL_ANSWER_RE.search(generated_so_far))
+        hit_step_limit = (not stopped_naturally) and (not has_final_answer)
+        used_forced_finalize = False
+
+        # Fair forced-finalize: if no final answer format was produced, ask once concisely
+        # and include both latency and generated tokens in total metrics.
+        if not has_final_answer:
+            finalize_prompt = self._build_finalize_prompt(
+                question=question,
+                reasoning_so_far=generated_so_far,
+                passages=accumulated_passages[-6:] if accumulated_passages else None,
+            )
+            fin_text, _, n_fin_tok, _ = self._generate_with_probs(
+                prompt=finalize_prompt,
+                max_new_tokens=32,
+            )
+            total_gen_tokens += n_fin_tok
+            used_forced_finalize = True
+
+            fin_clean = fin_text.strip()
+            if fin_clean:
+                if not _FINAL_ANSWER_RE.search(fin_clean):
+                    fin_clean = f"So the answer is: {fin_clean}"
+                if generated_so_far.strip():
+                    generated_so_far = generated_so_far.rstrip() + "\n" + fin_clean
+                else:
+                    generated_so_far = fin_clean
 
         return GenerationResult(
             prediction=generated_so_far.strip(),
             latency_sec=time.perf_counter() - start,
             generated_tokens=total_gen_tokens,
             num_retrievals=num_retrievals,
+            hit_step_limit=hit_step_limit,
+            used_forced_finalize=used_forced_finalize,
+            queries_log=queries_log,
         )
 
     def flare_direct(
@@ -381,9 +491,10 @@ class FLAREEngine:
         theta: float = 0.2,
         beta: float = 0.4,
         top_k: int = 2,
-        max_retrievals: int = 4,
+        max_retrievals: int = 6,
+        max_steps: int = 12,
     ) -> GenerationResult:
-        """Full FLARE-direct with low-probability token masking (beta=0.4)."""
+        """Full FLARE-direct with low-probability token masking."""
         return self._run_flare(
             question=question,
             retriever=retriever,
@@ -392,6 +503,7 @@ class FLAREEngine:
             beta=beta,
             top_k=top_k,
             max_retrievals=max_retrievals,
+            max_steps=max_steps,
         )
 
     def flare_no_mask(
@@ -401,7 +513,8 @@ class FLAREEngine:
         theta: float = 0.2,
         beta: float = 0.4,
         top_k: int = 2,
-        max_retrievals: int = 4,
+        max_retrievals: int = 6,
+        max_steps: int = 12,
     ) -> GenerationResult:
         """Ablation: FLARE-direct with masking disabled (use_masking=False)."""
         return self._run_flare(
@@ -412,6 +525,7 @@ class FLAREEngine:
             beta=beta,
             top_k=top_k,
             max_retrievals=max_retrievals,
+            max_steps=max_steps,
         )
 
     def run_method(
@@ -422,10 +536,11 @@ class FLAREEngine:
         theta: float = 0.2,
         beta: float = 0.4,
         top_k: int = 2,
-        max_retrievals: int = 4,
+        max_retrievals: int = 6,
+        max_steps: int = 12,
     ) -> GenerationResult:
         """Dispatch by method name."""
-        dispatch: Dict[str, object] = {
+        dispatch: Dict[str, Any] = {
             "no_retrieval": lambda: self.no_retrieval(question),
             "single_rag": lambda: self.single_rag(question, retriever, top_k=top_k),
             "flare_direct": lambda: self.flare_direct(
@@ -435,6 +550,7 @@ class FLAREEngine:
                 beta=beta,
                 top_k=top_k,
                 max_retrievals=max_retrievals,
+                max_steps=max_steps,
             ),
             "flare_no_mask": lambda: self.flare_no_mask(
                 question,
@@ -443,8 +559,9 @@ class FLAREEngine:
                 beta=beta,
                 top_k=top_k,
                 max_retrievals=max_retrievals,
+                max_steps=max_steps,
             ),
         }
         if method not in dispatch:
             raise ValueError(f"Unknown method: {method}. Expected one of {list(dispatch)}")
-        return dispatch[method]()  # type: ignore[operator]
+        return dispatch[method]()

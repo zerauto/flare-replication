@@ -1,9 +1,10 @@
-"""Main experiment runner for minimal FLARE-direct replication on 2WikiMultihopQA."""
+"""Main experiment runner (v2) for FLARE-direct replication on 2WikiMultihopQA."""
 
 from __future__ import annotations
 
 import argparse
 import os
+import time
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
@@ -17,11 +18,12 @@ from metrics import evaluate_prediction
 
 
 ALL_METHODS = ["no_retrieval", "single_rag", "flare_direct", "flare_no_mask"]
+REQUIRED_V2_COLUMNS = {"hit_step_limit", "used_forced_finalize", "queries_log"}
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run FLARE-direct replication experiments on 2WikiMultihopQA."
+        description="Run FLARE-direct v2 replication experiments on 2WikiMultihopQA."
     )
     parser.add_argument(
         "--num_samples",
@@ -32,14 +34,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output_path",
         type=str,
-        default="results.csv",
-        help="Path to save/resume CSV results (default: results.csv).",
+        default="results_v2.csv",
+        help="Path to save/resume CSV results (default: results_v2.csv).",
     )
     parser.add_argument(
         "--model_name",
         type=str,
-        default="Qwen/Qwen2.5-3B-Instruct",
-        help="Hugging Face model ID (default: Qwen/Qwen2.5-3B-Instruct).",
+        default="Qwen/Qwen2.5-7B-Instruct",
+        help="Hugging Face model ID (default: Qwen/Qwen2.5-7B-Instruct).",
     )
     parser.add_argument(
         "--dataset_name",
@@ -80,8 +82,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max_retrievals",
         type=int,
-        default=4,
-        help="Maximum retrieval triggers per question for FLARE (default: 4).",
+        default=6,
+        help="Maximum retrieval triggers per question for FLARE (default: 6).",
+    )
+    parser.add_argument(
+        "--max_steps",
+        type=int,
+        default=12,
+        help="Maximum sentence generation steps per question for FLARE (default: 12).",
     )
     parser.add_argument(
         "--save_every",
@@ -100,11 +108,19 @@ def parse_args() -> argparse.Namespace:
 
 
 def load_checkpoint(output_path: Path) -> Tuple[List[Dict[str, object]], Set[Tuple[str, str]]]:
-    """Load existing results CSV for checkpoint resume."""
+    """Load existing v2 results CSV for checkpoint resume, preventing v1/v2 schema mixing."""
     if not output_path.exists() or output_path.stat().st_size == 0:
         return [], set()
 
     df = pd.read_csv(output_path, dtype={"sample_id": str, "method": str})
+    missing_cols = REQUIRED_V2_COLUMNS - set(df.columns)
+    if missing_cols:
+        raise ValueError(
+            f"Refusing to resume from '{output_path}': missing v2 columns {sorted(missing_cols)}. "
+            "Please specify a separate v2 output file (e.g., --output_path results_v2.csv) "
+            "to avoid mixing v1 and v2 experiments."
+        )
+
     records = df.to_dict(orient="records")
     completed = {
         (str(row["sample_id"]), str(row["method"]))
@@ -122,7 +138,7 @@ def save_checkpoint(records: List[Dict[str, object]], output_path: Path) -> None
     os.replace(tmp_path, output_path)
 
 
-def print_summary(records: List[Dict[str, object]]) -> None:
+def print_summary(records: List[Dict[str, object]], elapsed_sec: float) -> None:
     """Print aggregated metrics grouped by method."""
     if not records:
         print("No results to summarize.")
@@ -138,16 +154,20 @@ def print_summary(records: List[Dict[str, object]]) -> None:
             latency_sec=("latency_sec", "mean"),
             generated_tokens=("generated_tokens", "mean"),
             num_retrievals=("num_retrievals", "mean"),
+            hit_step_limit_rate=("hit_step_limit", "mean"),
+            forced_finalize_rate=("used_forced_finalize", "mean"),
         )
         .reset_index()
     )
-    print("\n=== Experiment Summary ===")
+    print("\n=== Experiment Summary (v2) ===")
     print(summary.to_string(index=False, float_format=lambda x: f"{x:.4f}"))
+    print(f"\nTotal wall-clock time: {elapsed_sec:.1f}s ({elapsed_sec / 60:.2f} min)")
 
 
 def main() -> None:
     args = parse_args()
     output_path = Path(args.output_path)
+    run_start = time.perf_counter()
 
     print(
         f"[1/3] Loading 2WikiMultihopQA ({args.num_samples} samples, seed={args.seed}) "
@@ -175,7 +195,11 @@ def main() -> None:
         device_map="auto",
     )
 
-    print(f"[3/3] Running methods: {args.methods}")
+    print(
+        f"[3/3] Running methods: {args.methods} | "
+        f"theta={args.theta}, beta={args.beta}, top_k={args.top_k}, "
+        f"max_steps={args.max_steps}, max_retrievals={args.max_retrievals}"
+    )
     questions_since_save = 0
     unsaved_changes = False
 
@@ -199,6 +223,7 @@ def main() -> None:
                     beta=args.beta,
                     top_k=args.top_k,
                     max_retrievals=args.max_retrievals,
+                    max_steps=args.max_steps,
                 )
                 scores = evaluate_prediction(gen.prediction, gold_answer)
 
@@ -217,6 +242,9 @@ def main() -> None:
                         "latency_sec": round(gen.latency_sec, 4),
                         "generated_tokens": gen.generated_tokens,
                         "num_retrievals": gen.num_retrievals,
+                        "hit_step_limit": bool(gen.hit_step_limit),
+                        "used_forced_finalize": bool(gen.used_forced_finalize),
+                        "queries_log": gen.queries_log_json(),
                     }
                 )
                 completed.add((sample_id, method))
@@ -243,7 +271,7 @@ def main() -> None:
             save_checkpoint(records, output_path)
             print(f"[Checkpoint] Final save: {len(records)} rows -> {output_path}")
 
-    print_summary(records)
+    print_summary(records, elapsed_sec=time.perf_counter() - run_start)
 
 
 if __name__ == "__main__":
