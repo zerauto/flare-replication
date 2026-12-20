@@ -32,7 +32,8 @@ _FINAL_ANSWER_RE = re.compile(
     re.IGNORECASE,
 )
 _REFUSAL_RE = re.compile(
-    r"(?:information\s+not\s+provided|no\s+information\s+available|"
+    r"(?:information\s+not\s+provided|information\s+not\s+applicable|"
+    r"no\s+information\s+available|not\s+applicable|"
     r"not\s+provided\s+in\s+the|not\s+mentioned\s+in\s+the|"
     r"not\s+specified\s+in\s+the|does\s+not\s+(?:provide|mention|contain)|"
     r"cannot\s+be\s+determined|cannot\s+determine|unable\s+to\s+determine|"
@@ -164,6 +165,50 @@ def _slice_first_sentence(
     return acc_text, sliced, eos_reached
 
 
+_WORD_SPAN_RE = re.compile(r"[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*")
+
+
+def _mask_low_prob_words(
+    sentence_tokens: Sequence[TokenProb],
+    beta: float,
+) -> str:
+    """Word-level masking using character offset spans.
+
+    Reconstructs exact word/number spans from subword tokens. If ANY subword
+    token overlapping a word or number has prob < beta, the ENTIRE word/number
+    is removed. Surviving words are joined with a single space, preventing
+    glued words (e.g. 'ofBreakup', 'byer') or truncated numbers (e.g. '196').
+    """
+    if not sentence_tokens:
+        return ""
+
+    full_text_parts: List[str] = []
+    token_spans: List[Tuple[int, int, float]] = []
+    cursor = 0
+    for tp in sentence_tokens:
+        t_text = tp.text
+        end = cursor + len(t_text)
+        full_text_parts.append(t_text)
+        token_spans.append((cursor, end, tp.prob))
+        cursor = end
+
+    full_text = "".join(full_text_parts)
+    kept_words: List[str] = []
+
+    for match in _WORD_SPAN_RE.finditer(full_text):
+        w_start, w_end = match.span()
+        # Any token overlapping [w_start, w_end) contributes to this word's min prob
+        overlapping_probs = [
+            prob
+            for t_start, t_end, prob in token_spans
+            if t_end > w_start and t_start < w_end
+        ]
+        if overlapping_probs and min(overlapping_probs) >= beta:
+            kept_words.append(match.group(0))
+
+    return " ".join(kept_words)
+
+
 def _build_masked_query(
     sentence_text: str,
     sentence_tokens: Sequence[TokenProb],
@@ -177,9 +222,8 @@ def _build_masked_query(
         tokens = re.findall(r"[a-zA-Z0-9]+", raw_query)
         return raw_query if len(tokens) >= 2 else fallback_question
 
-    kept_parts = [tp.text for tp in sentence_tokens if tp.prob >= beta]
-    masked_raw = " ".join("".join(kept_parts).split()).strip()
-    cleaned = _clean_query_boilerplate(masked_raw)
+    masked_words = _mask_low_prob_words(sentence_tokens, beta=beta)
+    cleaned = _clean_query_boilerplate(masked_words)
     tokens = re.findall(r"[a-zA-Z0-9]+", cleaned)
     if len(tokens) < 2:
         return fallback_question
@@ -266,7 +310,9 @@ class FLAREEngine:
             parts.append(f"Reasoning so far:\n{reasoning_so_far.strip()}")
         parts.append(
             "Give your BEST concrete short answer based on the clues and your knowledge. "
-            "Do NOT say 'Information not provided', 'Unknown', or 'No information available'.\n"
+            "Do NOT say 'Information not provided', 'Not applicable', 'Unknown', or 'No information available'. "
+            "If asking where someone was born or their nationality, output only the concise place or "
+            "nationality (e.g., \"American\", \"Taiyuan\").\n"
             "Output ONLY one line in the exact format:\n"
             "So the answer is: <short answer>"
         )
@@ -413,9 +459,13 @@ class FLAREEngine:
         total_gen_tokens = 0
         num_retrievals = 0
         stopped_naturally = False
+        recovery_attempted = False
+        steps_taken = 0
+        seen_sentences: set[str] = set()
         max_context_docs = max(8, top_k * 2)
 
         for step_idx in range(1, max_steps + 1):
+            steps_taken = step_idx
             active_passages = (
                 accumulated_passages[-max_context_docs:] if accumulated_passages else None
             )
@@ -443,7 +493,7 @@ class FLAREEngine:
             should_retrieve = (min_prob < theta) and (num_retrievals < max_retrievals)
 
             if should_retrieve:
-                # Step 2: Build query (boilerplate-filtered, masked or unmasked) and retrieve top-k
+                # Step 2: Build query (boilerplate-filtered, word-level masked or unmasked) and retrieve top-k
                 query = _build_masked_query(
                     sentence_text=tentative_sent,
                     sentence_tokens=sent_tokens,
@@ -485,12 +535,17 @@ class FLAREEngine:
                     regen_tokens, regen_eos
                 )
 
-                # Anti-refusal recovery: if regeneration refused, try one question-based fallback
-                # retrieval (if budget allows and query != question), otherwise fall back to
-                # non-refusal tentative sentence instead of terminating early.
+                # Anti-refusal recovery: try at most one question-based fallback retrieval;
+                # if refusal persists or recovery was already tried, exit cleanly to forced-finalize
+                # instead of spinning until max_steps.
                 if _is_refusal_text(accepted_sent):
                     recovered = False
-                    if num_retrievals < max_retrievals and query != question:
+                    if (
+                        not recovery_attempted
+                        and num_retrievals < max_retrievals
+                        and query != question
+                    ):
+                        recovery_attempted = True
                         fb_docs = retriever.retrieve(question, top_k=top_k)
                         num_retrievals += 1
                         queries_log.append(
@@ -524,12 +579,8 @@ class FLAREEngine:
                             recovered = True
 
                     if not recovered:
-                        if tentative_sent.strip() and not _is_refusal_text(tentative_sent):
-                            accepted_sent = tentative_sent
-                            accepted_eos = False
-                        else:
-                            # Skip appending a refusal sentence and break to forced-finalize
-                            break
+                        # Recovery already attempted or still refused: hand off to forced-finalize
+                        break
 
                 if not accepted_sent.strip():
                     accepted_sent = tentative_sent
@@ -542,8 +593,14 @@ class FLAREEngine:
             if _is_refusal_text(accepted_sent):
                 break
 
-            # Append accepted sentence cleanly to prefix
+            # Guard against repetitive / no-progress sentences that would spin until max_steps
             clean_sent = accepted_sent.lstrip("\r\n")
+            norm_sent = " ".join(re.findall(r"[a-z0-9]+", clean_sent.lower()))
+            if not norm_sent or norm_sent in seen_sentences:
+                break
+            seen_sentences.add(norm_sent)
+
+            # Append accepted sentence cleanly to prefix
             if (
                 generated_so_far
                 and not generated_so_far[-1].isspace()
@@ -564,8 +621,14 @@ class FLAREEngine:
 
         has_valid_final_answer = bool(
             _FINAL_ANSWER_RE.search(generated_so_far)
-        ) and not _is_refusal_text(generated_so_far.splitlines()[-1] if generated_so_far.strip() else "")
-        hit_step_limit = (not stopped_naturally) and (not has_valid_final_answer)
+        ) and not _is_refusal_text(
+            generated_so_far.splitlines()[-1] if generated_so_far.strip() else ""
+        )
+        hit_step_limit = (
+            (steps_taken >= max_steps)
+            and (not stopped_naturally)
+            and (not has_valid_final_answer)
+        )
         used_forced_finalize = False
 
         # Fair forced-finalize: if no valid final answer format was produced, ask once concisely
