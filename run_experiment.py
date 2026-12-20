@@ -64,8 +64,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--top_k",
         type=int,
-        default=2,
-        help="Number of BM25 passages to retrieve (default: 2).",
+        default=4,
+        help="Number of BM25 passages to retrieve (default: 4).",
     )
     parser.add_argument(
         "--theta",

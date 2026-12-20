@@ -1,4 +1,4 @@
-"""FLARE-direct engine (v2) with forced finalization and query logging."""
+"""FLARE-direct engine (v2.1) with anti-refusal recovery, boilerplate filtering, and doc_titles logging."""
 
 from __future__ import annotations
 
@@ -16,9 +16,11 @@ from data_loader import BM25Retriever
 
 
 SYSTEM_PROMPT = (
-    "You are a concise and accurate question-answering assistant. "
-    "Answer the multi-hop question step by step in 1 to 3 short sentences, "
-    "and always finish with the exact format: 'So the answer is: <short answer>'."
+    "You are a concise and accurate multi-hop question-answering assistant. "
+    "Reason directly using concrete facts (avoid filler planning sentences like 'First, we need to identify...'). "
+    "Answer in 1 to 4 short factual sentences, and finish with the exact format: "
+    "'So the answer is: <short answer>'. "
+    "Never output 'Information not provided', 'No information available', or 'Unknown'."
 )
 
 _ABBREV_RE = re.compile(
@@ -29,6 +31,33 @@ _FINAL_ANSWER_RE = re.compile(
     r"(?:so\s+the\s+(?:final\s+)?answer\s+is|final\s+answer\s*:)",
     re.IGNORECASE,
 )
+_REFUSAL_RE = re.compile(
+    r"(?:information\s+not\s+provided|no\s+information\s+available|"
+    r"not\s+provided\s+in\s+the|not\s+mentioned\s+in\s+the|"
+    r"not\s+specified\s+in\s+the|does\s+not\s+(?:provide|mention|contain)|"
+    r"cannot\s+be\s+determined|cannot\s+determine|unable\s+to\s+determine|"
+    r"insufficient\s+information|\bunknown\b|\bn/a\b|not\s+available)",
+    re.IGNORECASE,
+)
+_BOILERPLATE_PATTERNS = [
+    re.compile(r"\bstep\s*\d+\s*[:\-]?", re.IGNORECASE),
+    re.compile(
+        r"\b(?:first|second|third|next|then|finally|therefore|thus|however)\s*,?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:to\s+(?:determine|find|answer)\s+(?:which|who|what|when|where|whether)[^,.!?]*)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:we\s+need\s+to|let'?s|i\s+need\s+to)\s+(?:identify|find|determine|check|compare|know)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:identify|find|determine|compare)\s+(?:the\s+)?(?:two|both)?\b",
+        re.IGNORECASE,
+    ),
+]
 
 
 @dataclass
@@ -58,6 +87,29 @@ class GenerationResult:
         return json.dumps(self.queries_log, ensure_ascii=False)
 
 
+def _extract_doc_title(doc: str) -> str:
+    """Extract the passage title from 'Title: body' format for concise logging."""
+    if ":" in doc:
+        title = doc.split(":", 1)[0].strip()
+        if title:
+            return title[:80]
+    return doc[:60].strip()
+
+
+def _is_refusal_text(text: str) -> bool:
+    """Return True if text contains a refusal/non-answer phrase."""
+    return bool(text and _REFUSAL_RE.search(text))
+
+
+def _clean_query_boilerplate(text: str) -> str:
+    """Remove generic planning boilerplate so BM25 focuses on entities and facts."""
+    cleaned = text
+    for pat in _BOILERPLATE_PATTERNS:
+        cleaned = pat.sub(" ", cleaned)
+    cleaned = re.sub(r"[^\w\s'-]", " ", cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
 def _slice_first_sentence(
     token_probs: Sequence[TokenProb],
     eos_reached: bool,
@@ -66,9 +118,6 @@ def _slice_first_sentence(
 
     Safely ignores leading whitespace/newlines so continuation steps do not
     prematurely terminate with an empty sentence.
-
-    Returns:
-        (sentence_text, sentence_token_probs, hit_eos_within_sentence)
     """
     if not token_probs:
         return "", [], eos_reached
@@ -91,9 +140,7 @@ def _slice_first_sentence(
         if len(stripped) < 4:
             continue
 
-        # Newline after non-empty content terminates the tentative sentence
         if "\n" in tp.text:
-            # Preserve leading whitespace, cut only at the first newline AFTER non-ws text
             leading_len = len(acc_text) - len(acc_text.lstrip(" \t\r\n"))
             body = acc_text[leading_len:]
             nl_pos = body.find("\n")
@@ -102,9 +149,7 @@ def _slice_first_sentence(
                 is_last = idx == len(token_probs) - 1
                 return sentence, sliced, (eos_reached and is_last)
 
-        # Check for sentence-ending punctuation
         if stripped[-1] in ".!?":
-            # Avoid splitting on abbreviations (e.g., "Dr.", "U.S.") or decimals
             if stripped[-1] == "." and _ABBREV_RE.search(stripped):
                 continue
             if (
@@ -126,16 +171,19 @@ def _build_masked_query(
     use_masking: bool,
     fallback_question: str,
 ) -> str:
-    """Construct the BM25 query from a tentative sentence, optionally masking low-prob tokens."""
+    """Construct the BM25 query from a tentative sentence, filtering boilerplate and optionally masking."""
     if not use_masking:
-        query = " ".join(sentence_text.split()).strip()
-        return query if re.search(r"[a-zA-Z0-9]", query) else fallback_question
+        raw_query = _clean_query_boilerplate(sentence_text)
+        tokens = re.findall(r"[a-zA-Z0-9]+", raw_query)
+        return raw_query if len(tokens) >= 2 else fallback_question
 
     kept_parts = [tp.text for tp in sentence_tokens if tp.prob >= beta]
-    masked_query = " ".join("".join(kept_parts).split()).strip()
-    if not re.search(r"[a-zA-Z0-9]", masked_query):
+    masked_raw = " ".join("".join(kept_parts).split()).strip()
+    cleaned = _clean_query_boilerplate(masked_raw)
+    tokens = re.findall(r"[a-zA-Z0-9]+", cleaned)
+    if len(tokens) < 2:
         return fallback_question
-    return masked_query
+    return cleaned
 
 
 class FLAREEngine:
@@ -166,21 +214,26 @@ class FLAREEngine:
         passages: Optional[Sequence[str]] = None,
         assistant_prefix: str = "",
     ) -> str:
-        """Format chat prompt with optional retrieved passages and assistant continuation prefix."""
+        """Format chat prompt with anti-refusal guidance for partial/noisy passages."""
         if passages:
             context_block = "\n".join(
                 f"[{i + 1}] {doc}" for i, doc in enumerate(passages)
             )
             user_content = (
-                f"Reference Passages:\n{context_block}\n\n"
+                f"Reference Passages (may contain only partial clues or noise):\n"
+                f"{context_block}\n\n"
                 f"Question: {question}\n"
-                "Answer concisely using the reference passages when helpful, and end with "
+                "Instructions: Do NOT answer 'Information not provided', 'Unknown', or "
+                "'No information available'. Extract any useful clues from the passages and "
+                "combine them with your own knowledge to continue step-by-step factual reasoning. "
+                "Only when you have reached a concrete conclusion, end with: "
                 "'So the answer is: <short answer>'."
             )
         else:
             user_content = (
                 f"Question: {question}\n"
-                "Answer concisely step by step, and end with "
+                "Instructions: State the key facts step by step (skip generic planning sentences), "
+                "never answer 'Unknown' or 'Information not provided', and end with: "
                 "'So the answer is: <short answer>'."
             )
 
@@ -201,7 +254,7 @@ class FLAREEngine:
         reasoning_so_far: str,
         passages: Optional[Sequence[str]] = None,
     ) -> str:
-        """Build a concise prompt forcing the model to output only the final answer line."""
+        """Build a concise prompt forcing a concrete short answer (forbidding refusal)."""
         parts: List[str] = []
         if passages:
             context_block = "\n".join(
@@ -212,7 +265,9 @@ class FLAREEngine:
         if reasoning_so_far.strip():
             parts.append(f"Reasoning so far:\n{reasoning_so_far.strip()}")
         parts.append(
-            "Based on the above, output ONLY the final answer in the exact format:\n"
+            "Give your BEST concrete short answer based on the clues and your knowledge. "
+            "Do NOT say 'Information not provided', 'Unknown', or 'No information available'.\n"
+            "Output ONLY one line in the exact format:\n"
             "So the answer is: <short answer>"
         )
 
@@ -221,7 +276,8 @@ class FLAREEngine:
                 "role": "system",
                 "content": (
                     "Output only one line in the exact format "
-                    "'So the answer is: <short answer>' with no extra explanation."
+                    "'So the answer is: <short answer>' with a concrete entity, date, or choice. "
+                    "Never refuse or say information is not provided."
                 ),
             },
             {"role": "user", "content": "\n\n".join(parts)},
@@ -237,11 +293,7 @@ class FLAREEngine:
         prompt: str,
         max_new_tokens: int = 64,
     ) -> Tuple[str, List[TokenProb], int, bool]:
-        """Run greedy generation and compute exact per-token probabilities via transition scores.
-
-        Returns:
-            (decoded_text, token_probs, total_generated_tokens, eos_reached)
-        """
+        """Run greedy generation and compute exact per-token probabilities via transition scores."""
         inputs = self.tokenizer(prompt, return_tensors="pt")
         inputs = {k: v.to(self.model.device) for k, v in inputs.items()}
         input_len = inputs["input_ids"].shape[1]
@@ -313,7 +365,7 @@ class FLAREEngine:
         self,
         question: str,
         retriever: BM25Retriever,
-        top_k: int = 2,
+        top_k: int = 4,
         max_new_tokens: int = 128,
     ) -> GenerationResult:
         """Baseline 2: Retrieve once using the original question, then answer."""
@@ -331,7 +383,13 @@ class FLAREEngine:
             num_retrievals=1,
             hit_step_limit=False,
             used_forced_finalize=False,
-            queries_log=[{"step": 1, "query": question}],
+            queries_log=[
+                {
+                    "step": 1,
+                    "query": question,
+                    "doc_titles": [_extract_doc_title(d) for d in passages],
+                }
+            ],
         )
 
     def _run_flare(
@@ -341,12 +399,12 @@ class FLAREEngine:
         use_masking: bool = True,
         theta: float = 0.2,
         beta: float = 0.4,
-        top_k: int = 2,
+        top_k: int = 4,
         max_retrievals: int = 6,
         max_steps: int = 12,
         max_sentence_tokens: int = 48,
     ) -> GenerationResult:
-        """Shared FLARE-direct loop supporting masking ablation, query logs, and forced finalize."""
+        """Shared FLARE-direct loop with anti-refusal recovery, doc_titles log, and forced finalize."""
         start = time.perf_counter()
         generated_so_far = ""
         accumulated_passages: List[str] = []
@@ -355,9 +413,12 @@ class FLAREEngine:
         total_gen_tokens = 0
         num_retrievals = 0
         stopped_naturally = False
+        max_context_docs = max(8, top_k * 2)
 
         for step_idx in range(1, max_steps + 1):
-            active_passages = accumulated_passages[-6:] if accumulated_passages else None
+            active_passages = (
+                accumulated_passages[-max_context_docs:] if accumulated_passages else None
+            )
 
             # Step 1: Generate tentative next sentence
             draft_prompt = self._build_prompt(
@@ -382,7 +443,7 @@ class FLAREEngine:
             should_retrieve = (min_prob < theta) and (num_retrievals < max_retrievals)
 
             if should_retrieve:
-                # Step 2: Build query (masked or unmasked) and retrieve top-k passages
+                # Step 2: Build query (boilerplate-filtered, masked or unmasked) and retrieve top-k
                 query = _build_masked_query(
                     sentence_text=tentative_sent,
                     sentence_tokens=sent_tokens,
@@ -390,22 +451,23 @@ class FLAREEngine:
                     use_masking=use_masking,
                     fallback_question=question,
                 )
+                new_docs = retriever.retrieve(query, top_k=top_k)
+                num_retrievals += 1
                 queries_log.append(
                     {
                         "step": step_idx,
                         "min_prob": round(min_prob, 4),
                         "draft": " ".join(tentative_sent.split()),
                         "query": query,
+                        "doc_titles": [_extract_doc_title(d) for d in new_docs],
                     }
                 )
-                new_docs = retriever.retrieve(query, top_k=top_k)
-                num_retrievals += 1
 
                 for doc in new_docs:
                     if doc not in seen_passages:
                         seen_passages.add(doc)
                         accumulated_passages.append(doc)
-                active_passages = accumulated_passages[-6:]
+                active_passages = accumulated_passages[-max_context_docs:]
 
                 # Step 3: Regenerate the next sentence conditioned on retrieved passages
                 regen_prompt = self._build_prompt(
@@ -422,12 +484,63 @@ class FLAREEngine:
                 accepted_sent, _, accepted_eos = _slice_first_sentence(
                     regen_tokens, regen_eos
                 )
+
+                # Anti-refusal recovery: if regeneration refused, try one question-based fallback
+                # retrieval (if budget allows and query != question), otherwise fall back to
+                # non-refusal tentative sentence instead of terminating early.
+                if _is_refusal_text(accepted_sent):
+                    recovered = False
+                    if num_retrievals < max_retrievals and query != question:
+                        fb_docs = retriever.retrieve(question, top_k=top_k)
+                        num_retrievals += 1
+                        queries_log.append(
+                            {
+                                "step": step_idx,
+                                "recovery": True,
+                                "query": question,
+                                "doc_titles": [_extract_doc_title(d) for d in fb_docs],
+                            }
+                        )
+                        for doc in fb_docs:
+                            if doc not in seen_passages:
+                                seen_passages.add(doc)
+                                accumulated_passages.append(doc)
+                        active_passages = accumulated_passages[-max_context_docs:]
+
+                        fb_prompt = self._build_prompt(
+                            question=question,
+                            passages=active_passages,
+                            assistant_prefix=generated_so_far,
+                        )
+                        _, fb_tokens, n_fb_tok, fb_eos = self._generate_with_probs(
+                            prompt=fb_prompt,
+                            max_new_tokens=max_sentence_tokens,
+                        )
+                        total_gen_tokens += n_fb_tok
+                        fb_sent, _, fb_sent_eos = _slice_first_sentence(fb_tokens, fb_eos)
+                        if fb_sent.strip() and not _is_refusal_text(fb_sent):
+                            accepted_sent = fb_sent
+                            accepted_eos = fb_sent_eos
+                            recovered = True
+
+                    if not recovered:
+                        if tentative_sent.strip() and not _is_refusal_text(tentative_sent):
+                            accepted_sent = tentative_sent
+                            accepted_eos = False
+                        else:
+                            # Skip appending a refusal sentence and break to forced-finalize
+                            break
+
                 if not accepted_sent.strip():
                     accepted_sent = tentative_sent
                     accepted_eos = sent_eos
             else:
                 accepted_sent = tentative_sent
                 accepted_eos = sent_eos
+
+            # Do not accept a refusal as a final stopping answer
+            if _is_refusal_text(accepted_sent):
+                break
 
             # Append accepted sentence cleanly to prefix
             clean_sent = accepted_sent.lstrip("\r\n")
@@ -441,22 +554,27 @@ class FLAREEngine:
             else:
                 generated_so_far += clean_sent
 
-            # Stop if EOS reached or final answer phrase produced
-            if accepted_eos or _FINAL_ANSWER_RE.search(clean_sent):
+            # Stop only on valid non-refusal final answer or natural EOS
+            if _FINAL_ANSWER_RE.search(clean_sent) and not _is_refusal_text(clean_sent):
+                stopped_naturally = True
+                break
+            if accepted_eos:
                 stopped_naturally = True
                 break
 
-        has_final_answer = bool(_FINAL_ANSWER_RE.search(generated_so_far))
-        hit_step_limit = (not stopped_naturally) and (not has_final_answer)
+        has_valid_final_answer = bool(
+            _FINAL_ANSWER_RE.search(generated_so_far)
+        ) and not _is_refusal_text(generated_so_far.splitlines()[-1] if generated_so_far.strip() else "")
+        hit_step_limit = (not stopped_naturally) and (not has_valid_final_answer)
         used_forced_finalize = False
 
-        # Fair forced-finalize: if no final answer format was produced, ask once concisely
+        # Fair forced-finalize: if no valid final answer format was produced, ask once concisely
         # and include both latency and generated tokens in total metrics.
-        if not has_final_answer:
+        if not has_valid_final_answer:
             finalize_prompt = self._build_finalize_prompt(
                 question=question,
                 reasoning_so_far=generated_so_far,
-                passages=accumulated_passages[-6:] if accumulated_passages else None,
+                passages=accumulated_passages[-max_context_docs:] if accumulated_passages else None,
             )
             fin_text, _, n_fin_tok, _ = self._generate_with_probs(
                 prompt=finalize_prompt,
@@ -490,7 +608,7 @@ class FLAREEngine:
         retriever: BM25Retriever,
         theta: float = 0.2,
         beta: float = 0.4,
-        top_k: int = 2,
+        top_k: int = 4,
         max_retrievals: int = 6,
         max_steps: int = 12,
     ) -> GenerationResult:
@@ -512,7 +630,7 @@ class FLAREEngine:
         retriever: BM25Retriever,
         theta: float = 0.2,
         beta: float = 0.4,
-        top_k: int = 2,
+        top_k: int = 4,
         max_retrievals: int = 6,
         max_steps: int = 12,
     ) -> GenerationResult:
@@ -535,7 +653,7 @@ class FLAREEngine:
         retriever: BM25Retriever,
         theta: float = 0.2,
         beta: float = 0.4,
-        top_k: int = 2,
+        top_k: int = 4,
         max_retrievals: int = 6,
         max_steps: int = 12,
     ) -> GenerationResult:
